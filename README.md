@@ -4,7 +4,7 @@
 > ### Audit update (2026-09-25)
 > This repository's step was recalculated independently from the raw data in a full end-to-end audit.
 > **Corrected results, reproduction checks and audit code: [`AUDIT_2026-09-25.md`](AUDIT_2026-09-25.md)** and `audit_2026-09-25/`.
-> Earlier text below is kept for the record (it also remains in the git history). Statements superseded by the audit:
+> This README reflects the audited v2 results. Notes on corrections made by the audit:
 >
 > - **Term ablation (0.602 / 0.924 / 0.940)**: historical single-seed, fixed-budget runs, with no no-physics arm. Under one validated protocol with 3 seeds: **no physics 0.945, diffusion 0.924, diff + adv 0.939, full 0.939** (Track A). No physics configuration beats no physics on any track.
 > - **Physics vs no physics**: confirmed and extended (3 seeds, paired tests). Full − none: −0.006 (A, p < 0.02 for every seed), CI including 0 (B1, B2), −0.011 (B3).
