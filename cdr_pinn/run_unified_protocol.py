@@ -1,52 +1,40 @@
 """
-CANONICAL CDR-PINO training / evaluation code (audit of record 2026-09-24/25).
+CDR-PINO training and evaluation under ONE protocol for every track.
 
-Ported from the audit's verified runner (results/code/cdr_unified_runner.py in the
-project-root repository). Every Step 8 number that is quoted in the paper comes from
-this script (plus analyze_unified.py and term_magnitudes.py). train_standard_protocol.py
-and run_validation_tracks.py are kept only to reproduce the historical (v1) numbers.
+Protocol (identical for every configuration, track and seed):
+  * Optimiser AdamW (lr 1e-3, weight decay 0 -- validation-selected), ReduceLROnPlateau on
+    validation BCE (factor 0.5, patience 2 checks), up to 80 epochs, early stopping on validation
+    AUC (check every 5 epochs, patience 4 checks), best-checkpoint restore, windows of 24 months
+    with truncated back-propagation through time.
+  * Track A: random 65/15/20 cell split. B1: 2-degree spatial blocks, 3 folds. B2: leave-one-region-
+    out (6 k-means regions). Validation for B1/B2 is carved as whole 2-degree blocks from the
+    training region. B3: held-out years (2000, 2008, 2009, 2015), validation years carved from the
+    remaining years; the terminal (pooled) label is rebuilt from the training months only.
+  * Seeds 42/43/44; the fold / region / year / pixel assignment is fixed (SPLIT_SEED = 42), so the
+    seeds vary only initialisation and training noise.
+  * Every run saves its test-cell (or test-cell-month) predictions and its checkpoint.
 
-What the unified protocol fixes (audit findings):
-  * Historical Track A (train_standard_protocol.py) and Tracks B1/B2/B3
-    (run_validation_tracks.py) used DIFFERENT protocols (A: AdamW + ReduceLROnPlateau,
-    80 epochs; B: Adam + cosine, 50-epoch budget for B1/B2) and were separately trained
-    models. -> ONE protocol (Track A's validated one) is applied to every track.
-  * Historical B3 supervised the terminal (LSE-pooled) data loss with fire_ever pooled
-    over ALL 2000-2022 months, including the held-out test years (label leakage).
-    -> For B3 the terminal label is rebuilt from TRAINING (fit) months only.
-    "B3orig" re-runs the historical leaky label for comparison only.
-  * Historical B1/B2 carved validation pixels at random from the training region, so
-    early stopping monitored an in-distribution score. -> Validation for spatial tracks
-    is carved as whole 2-degree blocks from the training region.
-  * Ablation, B1, B2 and B3 were single-seed. -> Seeds 42/43/44; fold / region /
-    held-out-year assignment is fixed (SPLIT_SEED=42), so seeds vary only model
-    initialisation and training noise.
-  * No per-cell predictions were saved. -> Every run saves its test-cell (or
-    test-cell-month) predictions and its checkpoint, for paired tests.
+Loss: pos-weighted BCE over all training cells + 0.5/0.5 mix with an LSE-pooled terminal BCE in
+the last window; boundary loss = mean |grad u|^2 on the boundary ring; initial-condition loss is
+identically 0 (u_0 = 0); loss weights w_i <- 0.9 w_i + 0.1 mean_norm/norm_i every 5 windows.
 
-The model, the losses, the covariates and the grid are NOT changed (model.py,
-losses.py, spectral_ops.py, preprocessing.py are used as-is). Loss facts, as
-implemented: data loss = pos-weighted BCE over all training cells (no negative
-sampling) + 0.5/0.5 mix with an LSE-pooled terminal BCE in the last window; BC =
-mean |grad u|^2 on the boundary ring (a du/dn proxy); IC loss is identically 0
-(u_0 = 0); loss weights w_i <- 0.9 w_i + 0.1 mean_norm/norm_i every 5 windows.
-
-Physics configurations (identical budget / protocol):
-  nophys   : data + IC losses only (PDE and BC removed)
-  diff     : + PDE residual with the diffusion term only (+ BC)
-  diffadv  : + diffusion + advection
-  full     : + diffusion + advection + reaction   (full CDR)
+Configurations:
+  nophys     : same operator, data + IC losses only (no PDE, no boundary loss)
+  diff       : + PDE residual with the diffusion term only (+ BC)
+  diffadv    : + diffusion + advection
+  full       : + diffusion + advection + reaction   (full CDR)
+  full_local : full CDR physics on a local convolutional operator (exploratory variant)
 
 Outputs (default Physics_Informed_FireRisk_Model/CDR_PINN_Data/unified/):
   meta.json, partitions.npz, track_<T>.json, pred_<tag>.npz, ckpt_<tag>.pt
 
 Usage (GPU, cdr_pinn_env):
-  python run_unified_protocol.py                              # everything (~102 runs)
-  python run_unified_protocol.py --tracks A --configs full --seeds 42
+  python run_unified_protocol.py --tracks A,B1,B2,B3 --configs nophys,full --seeds 42,43,44
   python run_unified_protocol.py --device cpu --epochs 1 --tracks A --configs nophys --seeds 42 --out <tmp>
 """
 import argparse
 import hashlib
+import math
 import json
 import os
 import subprocess
@@ -56,6 +44,7 @@ import time
 import numpy as np
 import torch
 import torch.optim as optim
+import torch.nn.functional as F
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from sklearn.cluster import KMeans
 from sklearn.metrics import roc_auc_score, average_precision_score
@@ -69,9 +58,17 @@ from losses import (data_loss_monthly, data_loss_terminal, pde_loss, bc_loss,  #
                     ic_loss, AdaptiveLossBalancer, lse_pool)
 from build_monthly_stacks import LON_MIN, LON_MAX, LAT_MIN, LAT_MAX, TARGET_H, TARGET_W  # noqa: E402
 from preprocessing import (DATA_PATH, load_tensors, covariate_stack, physics_covariates,  # noqa: E402
-                           grid_metadata, build_masks_3way)
+                           grid_metadata, build_masks_3way, N_INPUT_CHANNELS)
 
-OUT = os.path.join(STEP8_DIR, "CDR_PINN_Data", "unified")
+OUT = os.path.join(STEP8_DIR, "CDR_PINN_Data", "unified_corrected")
+# --- corrections of 2026-10-24 (peer-review items I01, I04, I10, I11, I19) -----------------------------
+# POOL_MODE "cumulative": the whole-record term is applied in EVERY training window to the log-sum-exp of all
+#   fit-month susceptibilities seen so far in the pass (earlier windows enter as detached constants, the
+#   current window carries the gradient), against the cumulative any-occurrence label up to the window end.
+#   "legacy" reproduces the earlier behaviour (final window only, T' = 2, fractional whole-record label).
+POOL_MODE = "cumulative"
+TAU = 5.0
+PDE_MULT = 1.0              # fixed multiplier of the equation-loss weight after gradient balancing
 
 # Track A's validated protocol, applied to every track
 WINDOW, N_EPOCHS, WIDTH, N_LAYERS, MODES, LR = 24, 80, 32, 4, 16, 1e-3
@@ -84,6 +81,13 @@ CONFIGS = {
     "diff":    dict(use_physics=True,  flags=dict(use_diffusion=True,  use_advection=False, use_reaction=False)),
     "diffadv": dict(use_physics=True,  flags=dict(use_diffusion=True,  use_advection=True,  use_reaction=False)),
     "full":    dict(use_physics=True,  flags=dict(use_diffusion=True,  use_advection=True,  use_reaction=True)),
+    "full_local": dict(use_physics=True, operator="local",
+                       flags=dict(use_diffusion=True, use_advection=True, use_reaction=True)),
+    # controls added after review (I11): same network, data and budget, but no equation content
+    "bconly":  dict(use_physics=True,  use_pde=False, use_bc=True,
+                    flags=dict(use_diffusion=False, use_advection=False, use_reaction=False)),   # boundary penalty only
+    "smooth":  dict(use_physics=True,  use_pde=True,  use_bc=True,
+                    flags=dict(use_diffusion=False, use_advection=False, use_reaction=False)),   # residual = du/dt only (temporal smoothing) + boundary
 }
 
 
@@ -163,7 +167,9 @@ def b2_regions(ctx, n_regions=6):
 def b3_years(ctx, test_frac=0.2):
     """IDENTICAL held-out years to run_validation_tracks.run_track_b3; validation years
     are carved from the remaining training years."""
-    years = ctx.years[:-1]
+    # a transition ti predicts the label of month ti+1, so it belongs to the year of the PREDICTED month
+    # (review item I19; the earlier code used the year of the input month, giving 38 instead of 37 test months)
+    years = ctx.years[1:]
     uy = np.unique(years)
     rng = np.random.RandomState(SPLIT_SEED)
     test_years = set(rng.choice(uy, size=max(1, int(len(uy) * test_frac)), replace=False).tolist())
@@ -182,7 +188,7 @@ def b3_years(ctx, test_frac=0.2):
 # --------------------------------------------------------------------------- #
 def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
                fit_months=None, val_months=None, test_months=None,
-               terminal_label_from_fit_months=False, tag=""):
+               terminal_label_from_fit_months=False, tag="", train_transitions=None):
     dev = ctx.device
     cfg = CONFIGS[cfg_name]
     torch.manual_seed(seed)
@@ -197,8 +203,8 @@ def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
     bnd_t = torch.tensor(ctx.boundary, dtype=torch.bool, device=dev)
     fit_t = torch.tensor(ctx.valid & fit_pix, dtype=torch.bool, device=dev)
 
-    # terminal label: pooled over ALL months (spatial tracks / historical B3orig) or over
-    # FIT months only (leak-free B3). Prediction index ti -> label month ti+1.
+    # terminal label: pooled over ALL months (spatial tracks) or over
+    # FIT months only (B3). Prediction index ti -> label month ti+1.
     if terminal_label_from_fit_months:
         idx = np.where(fit_months)[0] + 1
         term_np = (ctx.fire_ind_np[idx].max(axis=0) > 0).astype(np.float32)
@@ -210,11 +216,18 @@ def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
     pos_rate = fi[1:][torch.tensor(fit_months, device=dev)][:, fit_t].mean().item()
     pos_weight = (1 - pos_rate) / max(pos_rate, 1e-6)
 
-    model = CDRPINN(n_static_channels=7, width=WIDTH, modes_h=MODES, modes_w=MODES, n_layers=N_LAYERS).to(dev)
+    model = CDRPINN(n_input_channels=N_INPUT_CHANNELS, width=WIDTH, modes_h=MODES, modes_w=MODES,
+                    n_layers=N_LAYERS, operator=cfg.get("operator", "fno")).to(dev)
     opt = optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     sched = ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=2)
-    names = ["data", "pde", "bc", "ic"] if cfg["use_physics"] else ["data", "ic"]
+    use_pde = cfg.get("use_pde", True); use_bc = cfg.get("use_bc", True)
+    names = (["data"] + (["pde"] if use_pde else []) + (["bc"] if use_bc else []) + ["ic"]) if cfg["use_physics"] else ["data", "ic"]
     bal = AdaptiveLossBalancer(names, update_every=5)
+    if use_pde and PDE_MULT != 1.0:
+        bal.mult["pde"] = PDE_MULT
+    # cumulative any-occurrence label over FIT months only (the label of transition ti is month ti+1)
+    fire_lbl = (ctx.fire_ind_np[1:] > 0).astype(np.float32) * fit_months[:, None, None].astype(np.float32)
+    cum_label = torch.tensor(np.maximum.accumulate(fire_lbl, axis=0), device=dev)
 
     def rollout():
         model.eval()
@@ -229,7 +242,7 @@ def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
         return s  # (T-1,H,W) probabilities
 
     def score(s, pix, months):
-        """Spatial tracks: LSE-pooled score vs fire_ever (historical scoring).
+        """Spatial tracks: LSE-pooled score vs fire_ever.
         Temporal track: per-cell-month score vs the monthly indicator over `months`."""
         m = ctx.valid & pix
         if not temporal:
@@ -249,30 +262,45 @@ def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
     ep = -1
     for ep in range(N_EPOCHS):
         u = torch.zeros(1, 1, H, W, device=dev)
+        acc_exp = torch.zeros(H, W, device=dev); n_acc = 0
         tot_ep, nw = 0.0, 0
-        for start in range(0, T - 1, WINDOW):
-            end = min(start + WINDOW, T - 1)
+        T_train = T - 1 if train_transitions is None else int(train_transitions)   # forward track: no training windows after the fit period
+        for start in range(0, T_train, WINDOW):
+            end = min(start + WINDOW, T_train)
             L_ic = ic_loss(u) if start == 0 else torch.zeros((), device=dev)  # identically 0 (u_0 = 0)
             traj, flags = [u.detach()], [True]
             L_pde = L_bc = L_data = 0.0
             nd = 0
+            win_states = []
             for ti in range(start, end):
                 un = model(u, covariate_stack(t_, ti))
                 if cfg["use_physics"]:
-                    r, _ = model.pde_residual(u, un, dt_months=1.0, covariates=physics_covariates(t_, ti),
-                                              lat_rad_1d=ctx.lat_rad, dlon_rad=ctx.dlon_rad,
-                                              dlat_rad=ctx.dlat_rad, **cfg["flags"])
-                    L_pde = L_pde + pde_loss(r.squeeze(0), valid_t)
-                    mid = 0.5 * (u[0, 0] + un[0, 0])
-                    L_bc = L_bc + bc_loss(mid, ctx.lat_rad, ctx.dlon_rad, ctx.dlat_rad, bnd_t)
+                    if use_pde:
+                        r, _ = model.pde_residual(u, un, dt_months=1.0, covariates=physics_covariates(t_, ti),
+                                                  lat_rad_1d=ctx.lat_rad, dlon_rad=ctx.dlon_rad,
+                                                  dlat_rad=ctx.dlat_rad, **cfg["flags"])
+                        L_pde = L_pde + pde_loss(r.squeeze(0), valid_t)
+                    if use_bc:
+                        mid = 0.5 * (u[0, 0] + un[0, 0])
+                        L_bc = L_bc + bc_loss(mid, ctx.lat_rad, ctx.dlon_rad, ctx.dlat_rad, bnd_t)
                 if fit_months[ti]:
                     L_data = L_data + data_loss_monthly(un[0, 0], fi[ti + 1], fit_t, pos_weight=pos_weight)
                     nd += 1
+                    win_states.append(torch.sigmoid(un[0, 0]))
                 traj.append(un); flags.append(bool(fit_months[ti]))
                 u = un
             n = end - start
             L_data = L_data / nd if nd else torch.zeros((), device=dev)
-            if end >= T - 1:
+            if POOL_MODE == "cumulative":
+                if win_states:
+                    S = torch.stack(win_states, 0)
+                    cur = torch.exp(TAU * S).sum(0)
+                    n_cur = len(win_states)
+                    pooled = (torch.log(acc_exp + cur) - math.log(n_acc + n_cur)) / TAU
+                    L_term = F.binary_cross_entropy(pooled[fit_t].clamp(1e-6, 1 - 1e-6), cum_label[end - 1][fit_t])
+                    L_data = 0.5 * L_data + 0.5 * L_term
+                    acc_exp = acc_exp + cur.detach(); n_acc += n_cur
+            elif end >= T - 1:                                    # legacy behaviour
                 ts = torch.cat(traj, 0).squeeze(1)
                 sel = np.where(np.array(flags))[0]
                 if len(sel) > 1:
@@ -280,7 +308,10 @@ def train_eval(ctx, cfg_name, seed, fit_pix, val_pix, test_pix,
                     L_data = 0.5 * L_data + 0.5 * L_term
             losses = {"data": L_data, "ic": L_ic}
             if cfg["use_physics"]:
-                losses.update(pde=L_pde / n, bc=L_bc / n)
+                if use_pde:
+                    losses["pde"] = L_pde / n
+                if use_bc:
+                    losses["bc"] = L_bc / n
             total, _ = bal.combine(losses, list(model.parameters()))
             opt.zero_grad(); total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -341,33 +372,37 @@ def save(name, payload):
 
 
 def main():
-    global N_EPOCHS, OUT
+    global N_EPOCHS, OUT, POOL_MODE, PDE_MULT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--tracks", default="A,B3,B3orig,B1,B2")
+    ap.add_argument("--tracks", default="A,B1,B2,B3")
     ap.add_argument("--configs", default="nophys,diff,diffadv,full")
     ap.add_argument("--b2_configs", default="nophys,full")
     ap.add_argument("--seeds", default="42,43,44")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--epochs", type=int, default=N_EPOCHS)
     ap.add_argument("--out", default=OUT)
+    ap.add_argument("--pool_mode", default=POOL_MODE, choices=["cumulative", "legacy"])
+    ap.add_argument("--pde_mult", type=float, default=PDE_MULT)
     args = ap.parse_args()
     N_EPOCHS, OUT = args.epochs, args.out
+    POOL_MODE, PDE_MULT = args.pool_mode, args.pde_mult
     os.makedirs(OUT, exist_ok=True)
     dev = args.device
     ctx = Ctx(dev)
     seeds = [int(s) for s in args.seeds.split(",")]
     configs = args.configs.split(",")
-    meta = dict(protocol_date="2026-09-25 (ported from audit runner 2026-09-24)",
+    meta = dict(protocol="unified, 15-variable inputs",
                 script=os.path.abspath(__file__), code_commit=git_commit(STEP8_DIR),
                 data=DATA_PATH, data_sha256=sha256(DATA_PATH), torch=torch.__version__,
                 python=sys.version.split()[0],
                 gpu=torch.cuda.get_device_name(0) if dev == "cuda" else "cpu",
-                protocol=dict(window=WINDOW, epochs=N_EPOCHS, width=WIDTH, layers=N_LAYERS, modes=MODES, lr=LR,
+                protocol_params=dict(window=WINDOW, epochs=N_EPOCHS, width=WIDTH, layers=N_LAYERS, modes=MODES, lr=LR,
                               weight_decay=WEIGHT_DECAY, optimizer="AdamW",
                               scheduler="ReduceLROnPlateau(val BCE, factor .5, patience 2 checks)",
                               early_stop="val AUC, check every 5 ep, patience 4 checks", split_seed=SPLIT_SEED,
                               spatial_validation="whole 2deg blocks carved from the training region",
-                              b3_terminal_label="fit months only (B3); all months (B3orig, historical)"))
+                              b3_terminal_label="fit months only", pool_mode=POOL_MODE, pde_mult=PDE_MULT,
+                              laplacian_sign="corrected 2026-10-24", b3_year_definition="year of the predicted (label) month"))
     save("meta", meta)
     # export the exact partitions so the classical models can reuse them
     folds = b1_folds(ctx)
@@ -389,11 +424,11 @@ def main():
                 for s in seeds:
                     results.append(train_eval(ctx, c, s, tr, va, te, tag=f"A_{c}_s{s}"))
                     save("track_A", dict(meta=meta, results=results))
-        elif track in ("B3", "B3orig"):
+        elif track == "B3":
             fit_m, val_m, test_m, ty, vy = b3_years(ctx)
             allp = np.ones_like(ctx.valid)
-            leakfree = track == "B3"
-            cfgs = configs if leakfree else [c for c in ("nophys", "full") if c in configs] or ["nophys", "full"]
+            leakfree = True
+            cfgs = configs
             for c in cfgs:
                 for s in seeds:
                     r = train_eval(ctx, c, s, allp, allp, allp, fit_m, val_m, test_m,

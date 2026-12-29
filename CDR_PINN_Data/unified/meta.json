@@ -1,12 +1,13 @@
 {
- "audit_date": "2026-09-24",
- "code_commit": "cd1d298fcc042a7477effc8a6af5b294d090f8fb",
- "data": "D:\\FOREST FIRE MAPPING(INDIA)\\Physics_Informed_FireRisk_Model\\CDR_PINN_Data\\cdr_pinn_monthly_stacks.npz",
- "data_sha256": "ea7828a5651557c2ad08173c8828788230462c8d29dfebf691fd62c922c5a85d",
+ "protocol": "unified, 15-variable inputs",
+ "script": "D:\\FOREST FIRE MAPPING(INDIA)\\Physics_Informed_FireRisk_Model\\cdr_pinn\\run_unified_protocol.py",
+ "code_commit": "be9086915a5cac0bb7b36f5d6d8b786ceba40477",
+ "data": "D:\\FOREST FIRE MAPPING(INDIA)\\Physics_Informed_FireRisk_Model\\CDR_PINN_Data\\cdr_pino_15var_stack.npz",
+ "data_sha256": "b8fe9fac67ac8d2e6b9e9955e9bcf64c598c1a56bb2a1ce6aff622070c1b4261",
  "torch": "2.11.0+cu128",
  "python": "3.11.15",
  "gpu": "NVIDIA RTX PRO 4500 Blackwell",
- "protocol": {
+ "protocol_params": {
   "window": 24,
   "epochs": 80,
   "width": 32,
@@ -17,6 +18,8 @@
   "optimizer": "AdamW",
   "scheduler": "ReduceLROnPlateau(val BCE, factor .5, patience 2 checks)",
   "early_stop": "val AUC, check every 5 ep, patience 4 checks",
-  "split_seed": 42
+  "split_seed": 42,
+  "spatial_validation": "whole 2deg blocks carved from the training region",
+  "b3_terminal_label": "fit months only"
  }
 }

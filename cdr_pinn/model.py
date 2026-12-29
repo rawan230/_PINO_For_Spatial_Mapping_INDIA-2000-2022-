@@ -1,6 +1,9 @@
 """
-CDR-PINN model: FNO/PINO backbone + three physics heads (D_net, advection,
-rho_net) + the full CDR PDE residual, per CDR_PINN_Final_Design_STEP_D.md.
+CDR-PINO model: operator backbone (Fourier neural operator, or a local convolutional
+operator for the exploratory variant) + three physics heads (D_net, advection, rho_net) + the
+convection-diffusion-reaction PDE residual, per CDR_PINN_Final_Design_STEP_D.md. The operator
+input holds all 15 predictor variables of the reference study; the physics heads read them by
+group (biophysical/climatic -> diffusion, terrain -> advection, ignition/access -> reaction).
 
 Architecture defaults (width=64, modes~12-20, L=4, GELU) follow the PINO paper's
 own reported defaults (Li et al. 2023, Appendix A) as a starting point.
@@ -76,27 +79,48 @@ class FNO2d(nn.Module):
         return self.proj2(x)
 
 
+class LocalOperator2d(nn.Module):
+    """Exploratory local variant: the Fourier blocks are replaced by residual 3x3 convolution
+    blocks, so each cell's output depends only on a bounded neighbourhood (receptive field
+    2L+1 cells) rather than on the whole domain through a global Fourier representation."""
+
+    def __init__(self, in_ch, out_ch=1, width=32, n_layers=4):
+        super().__init__()
+        self.lift = nn.Conv2d(in_ch, width, kernel_size=1)
+        self.blocks = nn.ModuleList([nn.Conv2d(width, width, kernel_size=3, padding=1) for _ in range(n_layers)])
+        self.skips = nn.ModuleList([nn.Conv2d(width, width, kernel_size=1) for _ in range(n_layers)])
+        self.proj1 = nn.Conv2d(width, width, kernel_size=1)
+        self.proj2 = nn.Conv2d(width, out_ch, kernel_size=1)
+        self.act = nn.GELU()
+
+    def forward(self, x):
+        x = self.lift(x)
+        for conv, skip in zip(self.blocks, self.skips):
+            x = self.act(conv(x) + skip(x))
+        return self.proj2(self.act(self.proj1(x)))
+
+
 # --------------------------------------------------------------------------- #
 # Physics heads (CDR_PINN_Final_Design_STEP_D.md Section 1)
 # --------------------------------------------------------------------------- #
 
 class DiffusivityHead(nn.Module):
-    """D(x,y,t) = softplus(D_net([NDVI_F1, forest_frac]) - softplus(w_raw)*NDVI_anomaly).
-    STEP C resolution: forest_frac folded into D_net's input alongside NDVI_F1."""
+    """D(x,y,t) = softplus(D_net(z_t) - softplus(w_raw) * NDVI_anomaly), where z_t holds the 9
+    standardised monthly biophysical/climatic variables (NDVI, LST day/night, air temperature,
+    specific humidity, soil moisture, precipitation, wind, net longwave radiation)."""
 
-    def __init__(self, hidden=12):
+    def __init__(self, n_in=9, hidden=12):
         super().__init__()
         self.d_net = nn.Sequential(
-            nn.Linear(2, hidden), nn.Tanh(),
+            nn.Linear(n_in, hidden), nn.Tanh(),
             nn.Linear(hidden, hidden), nn.Tanh(),
             nn.Linear(hidden, 1),
         )
         self.w_raw = nn.Parameter(torch.tensor(0.0))
 
-    def forward(self, ndvi_f1, forest_frac, ndvi_anomaly):
-        # all inputs: (B, H, W)
-        stacked = torch.stack([ndvi_f1, forest_frac], dim=-1)  # (B,H,W,2)
-        z_struct = self.d_net(stacked).squeeze(-1)             # (B,H,W)
+    def forward(self, monthly, ndvi_anomaly):
+        # monthly: (B, 9, H, W); ndvi_anomaly: (B, H, W)
+        z_struct = self.d_net(monthly.permute(0, 2, 3, 1)).squeeze(-1)  # (B,H,W)
         z = z_struct - torch.nn.functional.softplus(self.w_raw) * ndvi_anomaly
         return torch.nn.functional.softplus(z)  # D(x,y,t), (B,H,W)
 
@@ -115,31 +139,29 @@ class AdvectionHead(nn.Module):
 
 
 class ReactionHead(nn.Module):
-    """rho(x,y,t) = softplus(rho_net([dryness, NDVI_F1, slope, dist_roads])),
-    R = rho * sigmoid(u) * (1 - sigmoid(u))  (CDR_PINN_Reaction_Design.md Sections 1-2).
+    """rho(x,y,t) = softplus(rho_net([dryness, NDVI, slope, d_roads, d_railways, d_waterways])),
+    R = rho * sigmoid(u) * (1 - sigmoid(u)).
 
-    Terminology (audit 2026-09-25): R is added to du/dt where u is the LOGIT. For the
-    probability s = sigmoid(u), ds/dt = s(1-s) du/dt, so the reaction alone gives
-    ds/dt = rho * s^2 * (1-s)^2 -- a logistic-type growth law acting on the logit,
-    NOT the Fisher-KPP term ds/dt = rho * s * (1-s). Describe it as a
-    "logistic-type (Fisher-KPP-inspired) reaction on the logit", never as plain
-    Fisher-KPP."""
+    R is added to du/dt where u is the LOGIT. For the probability s = sigmoid(u) the reaction alone
+    gives ds/dt = rho * s^2 * (1-s)^2: a logistic-type growth law acting on the logit, not the
+    Fisher-KPP term rho * s * (1-s). It is described as a logistic-type, Fisher-KPP-inspired
+    reaction on the logit."""
 
-    def __init__(self, hidden=12):
+    def __init__(self, n_in=6, hidden=12):
         super().__init__()
         self.rho_net = nn.Sequential(
-            nn.Linear(4, hidden), nn.Tanh(),
+            nn.Linear(n_in, hidden), nn.Tanh(),
             nn.Linear(hidden, hidden), nn.Tanh(),
             nn.Linear(hidden, 1),
         )
 
-    def rho(self, dryness, ndvi_f1, slope, dist_roads):
-        stacked = torch.stack([dryness, ndvi_f1, slope, dist_roads], dim=-1)
-        z = self.rho_net(stacked).squeeze(-1)
+    def rho(self, drivers):
+        # drivers: (B, 6, H, W)
+        z = self.rho_net(drivers.permute(0, 2, 3, 1)).squeeze(-1)
         return torch.nn.functional.softplus(z)
 
-    def forward(self, u, dryness, ndvi_f1, slope, dist_roads):
-        rho = self.rho(dryness, ndvi_f1, slope, dist_roads)
+    def forward(self, u, drivers):
+        rho = self.rho(drivers)
         s = torch.sigmoid(u)
         return rho * s * (1 - s)
 
@@ -153,11 +175,16 @@ class CDRPINN(nn.Module):
     CDR_PINN_Final_Design_STEP_D.md Section 3. `a_t` is the stacked static +
     monthly-varying covariate grid; `u_t` is appended as an extra input channel."""
 
-    def __init__(self, n_static_channels, width=64, modes_h=16, modes_w=16, n_layers=4):
+    def __init__(self, n_input_channels, width=64, modes_h=16, modes_w=16, n_layers=4, operator="fno"):
         super().__init__()
         # +1 channel for u_t itself (the state being evolved)
-        self.operator = FNO2d(in_ch=n_static_channels + 1, out_ch=1,
-                               width=width, modes_h=modes_h, modes_w=modes_w, n_layers=n_layers)
+        if operator == "fno":
+            self.operator = FNO2d(in_ch=n_input_channels + 1, out_ch=1,
+                                   width=width, modes_h=modes_h, modes_w=modes_w, n_layers=n_layers)
+        elif operator == "local":
+            self.operator = LocalOperator2d(in_ch=n_input_channels + 1, out_ch=1, width=width, n_layers=n_layers)
+        else:
+            raise ValueError(operator)
         self.D_head = DiffusivityHead()
         self.v_head = AdvectionHead()
         self.rho_head = ReactionHead()
@@ -172,7 +199,7 @@ class CDRPINN(nn.Module):
                       use_diffusion=True, use_advection=True, use_reaction=True):
         """Assemble the single combined CDR residual:
         r = du/dt - D*lap(u) + v.grad(u) - rho*sigma(u)(1-sigma(u))
-        with u the logit. Notes on what is implemented (audit 2026-09-25):
+        with u the logit. Notes on what is implemented :
         diffusion is the NON-conservative D * lap(u), not div(D grad u); the
         reaction acts on the logit (see ReactionHead); du/dt is a one-month forward
         difference and all spatial terms use the midpoint state 0.5(u_t + u_{t+1}).
@@ -219,10 +246,9 @@ class CDRPINN(nn.Module):
         du_dx = crop2d(du_dx_ext, H, W)
         du_dy = crop2d(du_dy_ext, H, W)
 
-        D = self.D_head(covariates["ndvi_f1"], covariates["forest_frac"], covariates["ndvi_anomaly"])
+        D = self.D_head(covariates["monthly"], covariates["ndvi_anomaly"])
         vx, vy = self.v_head(covariates["grad_e_x"], covariates["grad_e_y"])
-        R_term = self.rho_head(u_mid, covariates["dryness"], covariates["ndvi_f1"],
-                                covariates["slope"], covariates["dist_roads"])
+        R_term = self.rho_head(u_mid, covariates["reaction_drivers"])
 
         diffusion_term = D * lap if use_diffusion else torch.zeros_like(lap)
         advection_term = (vx * du_dx + vy * du_dy) if use_advection else torch.zeros_like(lap)

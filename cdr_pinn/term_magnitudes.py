@@ -1,6 +1,5 @@
 """
-Numerical physics audit of trained CDR-PINO checkpoints (port of the audit's
-results/code/cdr_term_magnitudes.py).
+Physical-consistency diagnostic of trained CDR-PINO checkpoints.
 
 For a checkpoint, roll out all T-1 = 265 monthly transitions and measure, over the
 valid in-India cells, the magnitude of every term of the FULL implemented residual
@@ -32,7 +31,7 @@ import torch
 CDR_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, CDR_DIR)
 from model import CDRPINN  # noqa: E402
-from preprocessing import load_tensors, covariate_stack, physics_covariates, grid_metadata  # noqa: E402
+from preprocessing import load_tensors, covariate_stack, physics_covariates, grid_metadata, N_INPUT_CHANNELS  # noqa: E402
 from run_unified_protocol import OUT as UNIFIED_DIR, WIDTH, MODES, N_LAYERS  # noqa: E402
 
 DEFAULT_TAGS = "A_nophys_s42,A_diff_s42,A_diffadv_s42,A_full_s42"
@@ -44,7 +43,8 @@ def term_magnitudes(ck_path, tag, tensors, ndvi_f1, T, out_dir):
     valid = torch.tensor(v_np)
     bnd = v_np & (~np.roll(v_np, 1, 0) | ~np.roll(v_np, -1, 0) | ~np.roll(v_np, 1, 1) | ~np.roll(v_np, -1, 1))
     lat, dlat, dlon = grid_metadata(dev)
-    m = CDRPINN(n_static_channels=7, width=WIDTH, modes_h=MODES, modes_w=MODES, n_layers=N_LAYERS)
+    m = CDRPINN(n_input_channels=N_INPUT_CHANNELS, width=WIDTH, modes_h=MODES, modes_w=MODES, n_layers=N_LAYERS,
+                operator="local" if "full_local" in tag else "fno")
     ck = torch.load(ck_path, map_location="cpu", weights_only=False)
     m.load_state_dict(ck["model_state"]); m.eval()
     stats = {k: [] for k in ("dudt", "diff", "adv", "react", "resid", "D_mean", "D_max", "rho_mean", "rho_max",

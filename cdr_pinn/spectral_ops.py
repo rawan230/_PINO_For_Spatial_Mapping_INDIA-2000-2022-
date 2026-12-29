@@ -51,16 +51,28 @@ def spherical_gradient(u: torch.Tensor, lat_rad_1d: torch.Tensor, dlon_rad: floa
 
 
 def spherical_laplacian(u: torch.Tensor, lat_rad_1d: torch.Tensor, dlon_rad: float,
-                         dlat_rad: float, R: float = EARTH_RADIUS_KM) -> torch.Tensor:
+                         dlat_rad: float, R: float = EARTH_RADIUS_KM,
+                         legacy_sign: bool = False) -> torch.Tensor:
     """Exact 2D Laplace-Beltrami operator on the sphere (CDR_PINN_Diffusion_Design_v2.md
-    Section 2):  grad^2 u = 1/(R^2 cos^2(lat)) u_lonlon + 1/R^2 u_latlat - tan(lat)/R^2 u_lat
-    """
+    Section 2):  grad^2 u = 1/(R^2 cos^2(lat)) u_lonlon + 1/R^2 u_latlat - tan(lat)/R^2 u_phi,
+    where u_phi is the derivative with respect to LATITUDE (increasing northward).
+
+    Row convention (fix of 2026-10-24, reviewer issue I04): `fft_derivative_1d` differentiates with
+    respect to the row index with a positive spacing, i.e. along the direction in which rows
+    increase. On this project's grid the rows run SOUTHWARD (latitude decreases with the row
+    index), so that derivative equals -u_phi and the first-order metric term must enter with the
+    opposite sign. The direction is read from the first two latitudes (the cropped region of the
+    symmetric extension, where the operator is used, keeps the original orientation). The earlier
+    implementation (legacy_sign=True) used u_row directly and therefore had the wrong sign of the
+    tan(lat) term."""
     u_lonlon = fft_derivative_1d(u, dlon_rad, axis=-1, order=2)
     u_latlat = fft_derivative_1d(u, dlat_rad, axis=-2, order=2)
-    u_lat = fft_derivative_1d(u, dlat_rad, axis=-2, order=1)
+    u_row = fft_derivative_1d(u, dlat_rad, axis=-2, order=1)
     cos_lat = torch.cos(lat_rad_1d).reshape(-1, 1).to(u.device)
     tan_lat = torch.tan(lat_rad_1d).reshape(-1, 1).to(u.device)
-    return (u_lonlon / (R ** 2 * cos_lat ** 2)) + (u_latlat / R ** 2) - (tan_lat * u_lat / R ** 2)
+    direction = 1.0 if float(lat_rad_1d[1]) > float(lat_rad_1d[0]) else -1.0
+    u_phi = u_row if legacy_sign else direction * u_row
+    return (u_lonlon / (R ** 2 * cos_lat ** 2)) + (u_latlat / R ** 2) - (tan_lat * u_phi / R ** 2)
 
 
 def neumann_periodic_extend(u: torch.Tensor, axis: int) -> torch.Tensor:

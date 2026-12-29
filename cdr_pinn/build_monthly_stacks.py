@@ -1,39 +1,28 @@
 """
-Builds the per-month (a_t, u_t) training data the CDR-PINN needs, from raw
-source files -- none of this exists pre-built anywhere in the project (confirmed
-by direct recon of NDVI_DATA_INDIA_ and the FLDAS folder: both notebooks compute
-monthly stacks transiently in RAM and only persist time-mean summaries).
+Builds the monthly (a_t, u_t) input stack of the CDR-PINO on the 256x256 (~12 km) grid from
+the raw source files. All 15 predictor variables of the reference study (Biswas et al. 2025,
+Table 3) enter as input channels:
 
-Target grid: 256x256, same real India bounds used throughout the CDR-PINN design
-docs (lon [68.20,97.40], lat [6.75,37.09]) -- downsampled via Resampling.average
-(this project's established convention for continuous-field aggregation, e.g.
-Step 4/6's FLDAS and land-cover resampling), not naive/incorrect block-decimation.
+  monthly (9): NDVI (MOD13A3), LST day, LST night (MOD11A2), air temperature, specific
+               humidity, soil moisture, precipitation, wind speed, net longwave radiation (FLDAS)
+  static  (6): elevation, slope, aspect (SRTMGL3), distance to roads, railways, waterways (OSM)
+
+Grid: 256x256, lon [68.20, 97.40], lat [6.75, 37.09]; continuous fields are aggregated from
+their native grids with area-averaging (Resampling.average). Aspect is averaged as
+sin/cos so that the 0/360 degree discontinuity does not contaminate cell means.
+
+Quality control: NDVI keeps MOD13A3 pixel-reliability {0,1} (VI_Quality MODLAND bits 0-1 in
+{0,1} and bit 14 == 0 for 2007-03/04, whose reliability layer is missing); LST keeps MOD11A2
+QC bits 0-1 <= 1 and takes the mean of the valid 8-day composites of each calendar month;
+precipitation uses the exact number of days of each month.
+
+Point-to-pixel indexing uses floor on pixel edges (the pixel whose footprint contains the point).
+Derived inputs: NDVI anomaly and a dryness proxy (z-scored combination of air-temperature,
+relative-humidity, soil-moisture and precipitation anomalies against the 2001-2020 monthly
+climatology; Tetens saturation vapour pressure for RH). The z-score statistics are taken over
+the whole stack: a transductive normalisation of unlabelled covariates, disclosed in the paper.
 
 Run with --smoke-test first (3 sample months) before the full 266-month build.
-
-Audit corrections (2026-09-24/25, see ../AUDIT_2026-09-25.md):
-  * NDVI months whose pixel_reliability file is missing (2007-03, 2007-04 -- only a
-    partial .crdownload exists) were previously dropped entirely (NaN -> 0 in
-    preprocessing.load_tensors). They are now QA-filtered from the VI_Quality layer
-    instead (MODLAND bits 0-1 in {0,1} AND bit 14 "possible snow/ice" == 0), which
-    reproduces the pixel_reliability {0,1} mask exactly (100.000% pixel agreement,
-    verified on 2007-02 where both layers exist).
-  * Precipitation uses the exact number of days in each month (was a 30-day
-    approximation).
-  * Point -> pixel indexing (fire_ever, forest_frac, monthly fire_indicator) is by
-    explicit floor on pixel EDGES of the true grid transform (the pixel whose
-    footprint contains the point); points outside the grid are dropped, not
-    clipped onto edge cells.
-  * The output path can be redirected (--out); by default an existing v1 stack is
-    first preserved as cdr_pinn_monthly_stacks_v1.npz before being replaced.
-
-STACK PROVENANCE: The published audit results (2026-09-25) used the stack built BEFORE
-these fixes (cdr_pinn_monthly_stacks.npz, sha256 ea7828a5651557c2ad08173c8828788230462c8d29dfebf691fd62c922c5a85d).
-Rebuilding with this version changes the input slightly (2007-03/04 NDVI no longer
-all-NaN, exact-day precipitation, true native transform for fire_ever/forest_frac --
-e.g. 9,170 vs 9,161 fire_ever>0 cells), and all CDR-PINO results would need re-running.
-Do NOT rebuild the stack if you want to reproduce the published numbers; use
-build_monthly_stacks.py --out <other path> + CDR_PINN_STACK=<other path> to experiment.
 """
 import argparse
 import glob
@@ -63,12 +52,12 @@ NDVI_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\NDVI_DATA_INDIA_\NDVI TIF File_INDIA"
 FLDAS_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\FLDAS Noah Land Surface Model L4 Global Monthly 0.1 x 0.1 degree (MERRA-2 and CHIRPS) (FLDAS_NOAH01_C_GL_M)"
 FIRE_CSV = r"D:\FOREST FIRE MAPPING(INDIA)\Forest fire Extraction in INDIA(2000-2022)\Forest_Fire_Outputs\all_forest_fires_2000_2022.csv"
 PARQUET_PATH = r"D:\FOREST FIRE MAPPING(INDIA)\Integrated_Analysis\Integrated_Outputs\Integrated_FireRisk_Pixels.parquet"
+LST_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\LST_analysis\LST_DAY_NIGHT_INDIA_DATA"
 TERRAIN_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\Terrain_Elevation_Slope_Aspect_Analysis\Terrain_Outputs"
 ACCESS_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\Distance_Roads_Railways_Waterways_Analysis\Accessibility_Outputs"
 
 OUT_DIR = r"D:\FOREST FIRE MAPPING(INDIA)\Physics_Informed_FireRisk_Model\CDR_PINN_Data"
-DEFAULT_OUT_PATH = os.path.join(OUT_DIR, "cdr_pinn_monthly_stacks.npz")
-V1_BACKUP_PATH = os.path.join(OUT_DIR, "cdr_pinn_monthly_stacks_v1.npz")
+DEFAULT_OUT_PATH = os.path.join(OUT_DIR, "cdr_pino_15var_stack.npz")
 
 # Native NDVI grid (MOD13A3 1 km, 3641 x 3504). Its true top edge is 37.091667 N, NOT
 # the rounded 37.09 used for the 256x256 target grid, so the native transform is read
@@ -201,10 +190,50 @@ def process_fldas_month(nc_path, month_ts):
     precip_mm_month = rainf * 86400.0 * float(month_ts.days_in_month)
 
     variables = {
-        "tair_k": tair_k, "wind": wind, "rh": rh, "precip_mm": precip_mm_month,
+        "tair_k": tair_k, "qair": qair, "wind": wind, "rh": rh, "precip_mm": precip_mm_month,
         "lwnet": lwnet, "soilm_surf": soilm_surf,
     }
     return {k: resample_to_target(v, src_transform, "EPSG:4326") for k, v in variables.items()}
+
+
+# ---------------------------------------------------------------------- #
+# LST (MOD11A2.061, 8-day composites -> calendar-month mean)
+# ---------------------------------------------------------------------- #
+
+def index_lst_files():
+    """{(year, month): [(day_path, night_path, qc_day_path, qc_night_path), ...]} for complete composites."""
+    bands = {}
+    for f in glob.glob(os.path.join(LST_DIR, "MOD11A2.061_*_aid0001.tif")):
+        m = re.search(r"MOD11A2\.061_(LST_Day_1km|LST_Night_1km|QC_Day|QC_Night)_(\d{8})T", os.path.basename(f))
+        if m:
+            bands.setdefault(m.group(1), {})[m.group(2)] = f
+    need = ("LST_Day_1km", "LST_Night_1km", "QC_Day", "QC_Night")
+    dates = sorted(set.intersection(*[set(bands.get(b, {})) for b in need]))
+    out = {}
+    for d in dates:
+        if "20001101" <= d <= "20221215":
+            out.setdefault((int(d[:4]), int(d[4:6])), []).append(tuple(bands[b][d] for b in need))
+    return out
+
+
+def process_lst_month(composites):
+    """Mean of the valid (QC bits 0-1 <= 1, DN > 0) 8-day composites, resampled to the target grid."""
+    res = {}
+    for name, ix_v, ix_q in (("lst_day", 0, 2), ("lst_night", 1, 3)):
+        s_acc = n_acc = None
+        for comp in composites:
+            with rasterio.open(comp[ix_v]) as src:
+                raw = src.read(1); transform, crs = src.transform, src.crs
+            with rasterio.open(comp[ix_q]) as src:
+                qc = src.read(1)
+            ok = (raw > 0) & ((qc & 0x03) <= 1)
+            val = np.where(ok, raw.astype(np.float32) * 0.02 - 273.15, 0.0).astype(np.float32)
+            if s_acc is None:
+                s_acc = np.zeros_like(val); n_acc = np.zeros(val.shape, np.uint8)
+            s_acc += val; n_acc += ok
+        mean = np.where(n_acc > 0, s_acc / np.maximum(n_acc, 1), np.nan).astype(np.float32)
+        res[name] = resample_to_target(mean, transform, crs)
+    return res
 
 
 # ---------------------------------------------------------------------- #
@@ -220,6 +249,20 @@ def process_static_grid(tif_path):
     return resample_to_target(arr, transform, crs)
 
 
+def process_aspect_sincos(tif_path):
+    """Aspect (degrees clockwise from north, nodata/flat = NaN or <0) -> area-averaged sin and cos."""
+    with rasterio.open(tif_path) as src:
+        arr = src.read(1).astype(np.float32)
+        transform, crs, nodata = src.transform, src.crs, src.nodata
+    bad = ~np.isfinite(arr) | (arr < 0) | (arr > 360)
+    if nodata is not None:
+        bad |= arr == nodata
+    rad = np.deg2rad(arr)
+    s = np.where(bad, np.nan, np.sin(rad)).astype(np.float32)
+    c = np.where(bad, np.nan, np.cos(rad)).astype(np.float32)
+    return resample_to_target(s, transform, crs), resample_to_target(c, transform, crs)
+
+
 def native_ndvi_transform():
     """Affine transform of the native MOD13A3 1 km grid, read from a RAW NDVI GeoTIFF
     (the grid every Step 6 parquet row refers to)."""
@@ -231,9 +274,7 @@ def native_ndvi_transform():
 
 def points_to_rowcol(transform, lon, lat, h, w):
     """Row/col of the pixel whose FOOTPRINT contains each point: explicit floor on pixel
-    EDGES of the affine transform. (The v1 code used `inv * (lon, lat)` + int
-    truncation, which equals floor only for non-negative pixel coordinates, i.e. for
-    points inside the grid; out-of-grid points were then clipped onto edge cells.)
+    EDGES of the affine transform.
     Returns (rows, cols, inside) -- points outside the grid are flagged, never clipped."""
     cols_f, rows_f = (~transform) * (np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
     rows = np.floor(rows_f).astype(np.int64)
@@ -246,9 +287,8 @@ def parquet_column_to_target(column):
     """Rasterise one per-pixel column of the Step 6 parquet onto the native NDVI grid,
     then average-resample it to the 256x256 target grid. Parquet lon/lat are native
     pixel CENTRES (pixel coordinate = k + 0.5), so floor-on-edges recovers each row's
-    own native pixel exactly. (v1 rebuilt the native transform with from_bounds(...,
-    37.09) instead of the true 37.091667 top edge -- a 0.2-pixel offset that happened
-    not to change any row index, but also mis-registered the resample by ~0.2 px.)"""
+    own native pixel exactly. The native transform is read from a raw NDVI file (true top
+    edge 37.091667 N), not rebuilt from rounded bounds."""
     import pyarrow.parquet as pq
     df = pq.read_table(PARQUET_PATH, columns=["lon", "lat", column]).to_pandas()
     native_transform = native_ndvi_transform()
@@ -264,9 +304,7 @@ def build_fire_ever_grid():
     """Resample the Step 6 fire_ever label (native NDVI resolution) down to the target
     grid via averaging -> a fractional burned-pixel-proportion soft label.
 
-    Label provenance: the v1 Step 6 parquet's fire_ever was half-pixel shifted (audit
-    2026-09-25); Step 6 is regenerated with the corrected (containing-pixel) label and
-    this function simply re-reads the same column name from the regenerated parquet."""
+    The Step 6 label uses the containing-pixel (floor) rasterisation of the Step 1 points."""
     return parquet_column_to_target("fire_ever")
 
 
@@ -301,6 +339,7 @@ def main(smoke_test, out_path=None):
     print("Indexing source files...")
     ndvi_by_date, qa_by_date, viq_by_date = index_ndvi_files()
     fldas_by_date = index_fldas_files()
+    lst_by_month = index_lst_files()
     _fire_df = pd.read_csv(FIRE_CSV, usecols=["longitude", "latitude", "year", "month"])
     print(f"  NDVI months found: {len(ndvi_by_date)}, FLDAS months found: {len(fldas_by_date)}")
 
@@ -312,7 +351,8 @@ def main(smoke_test, out_path=None):
     n = len(months)
     ndvi_stack = np.full((n, TARGET_H, TARGET_W), np.nan, dtype=np.float32)
     fldas_stacks = {k: np.full((n, TARGET_H, TARGET_W), np.nan, dtype=np.float32)
-                    for k in ["tair_k", "wind", "rh", "precip_mm", "lwnet", "soilm_surf"]}
+                    for k in ["tair_k", "qair", "wind", "rh", "precip_mm", "lwnet", "soilm_surf"]}
+    lst_stacks = {k: np.full((n, TARGET_H, TARGET_W), np.nan, dtype=np.float32) for k in ("lst_day", "lst_night")}
     fire_indicator = np.zeros((n, TARGET_H, TARGET_W), dtype=np.float32)
     month_index = pd.DataFrame({"date": months, "year": [m.year for m in months], "month": [m.month for m in months]})
 
@@ -332,6 +372,10 @@ def main(smoke_test, out_path=None):
                 fldas_stacks[k][i] = v
         else:
             missing_fldas.append(m)
+
+        if (m.year, m.month) in lst_by_month:
+            for k, v in process_lst_month(lst_by_month[(m.year, m.month)]).items():
+                lst_stacks[k][i] = v
 
         fire_indicator[i] = build_monthly_fire_indicator(m)
 
@@ -387,6 +431,7 @@ def main(smoke_test, out_path=None):
     print("Building static layers (elevation, slope, dist_roads, dist_railways, dist_waterways)...")
     elevation = process_static_grid(os.path.join(TERRAIN_DIR, "T1_Elevation_native_1km.tif"))
     slope = process_static_grid(os.path.join(TERRAIN_DIR, "T2_Slope_native_1km.tif"))
+    aspect_sin, aspect_cos = process_aspect_sincos(os.path.join(TERRAIN_DIR, "T3_Aspect_native_1km.tif"))
     dist_roads = process_static_grid(os.path.join(ACCESS_DIR, "D1_Distance_to_Roads_native_1km.tif"))
     dist_railways = process_static_grid(os.path.join(ACCESS_DIR, "D2_Distance_to_Railways_native_1km.tif"))
     dist_waterways = process_static_grid(os.path.join(ACCESS_DIR, "D3_Distance_to_Waterways_native_1km.tif"))
@@ -398,17 +443,14 @@ def main(smoke_test, out_path=None):
 
     if out_path is None:
         out_path = os.path.join(OUT_DIR, "cdr_pinn_monthly_stacks_smoketest.npz") if smoke_test else DEFAULT_OUT_PATH
-    if (not smoke_test and os.path.abspath(out_path) == os.path.abspath(DEFAULT_OUT_PATH)
-            and os.path.exists(DEFAULT_OUT_PATH) and not os.path.exists(V1_BACKUP_PATH)):
-        print(f"Preserving the existing (v1) stack as {V1_BACKUP_PATH}")
-        shutil.copy2(DEFAULT_OUT_PATH, V1_BACKUP_PATH)
     np.savez_compressed(
         out_path,
         months=np.array([m.isoformat() for m in months]),
         ndvi_stack=ndvi_stack, ndvi_anomaly=ndvi_anomaly, ndvi_f1=ndvi_f1,
         fire_indicator=fire_indicator, fire_ever_frac=fire_ever_frac,
         dryness_proxy=dryness_proxy,
-        elevation=elevation, slope=slope,
+        elevation=elevation, slope=slope, aspect_sin=aspect_sin, aspect_cos=aspect_cos,
+        **lst_stacks,
         dist_roads=dist_roads, dist_railways=dist_railways, dist_waterways=dist_waterways,
         **{f"fldas_{k}": v for k, v in fldas_stacks.items()},
         **{f"fldas_{k}_anomaly": v for k, v in fldas_anomaly.items()},
@@ -417,7 +459,7 @@ def main(smoke_test, out_path=None):
     print(f"  ndvi_stack shape: {ndvi_stack.shape}, NaN fraction: {np.isnan(ndvi_stack).mean():.3f}")
     all_nan = [str(months[i].date()) for i in range(n) if np.isnan(ndvi_stack[i]).all()]
     print(f"  all-NaN NDVI months: {all_nan if all_nan else 'none'}")
-    print("  NEXT: python add_missing_static_fields.py  (adds forest_frac, grad_e_x, grad_e_y)")
+    print("  NEXT: python add_missing_static_fields.py --path <this file>  (adds forest_frac, grad_e_x, grad_e_y)")
     print(f"  fire_indicator: {fire_indicator.shape}, months with any fire: {(fire_indicator.sum(axis=(1,2))>0).sum()}/{n}")
     print(f"  fire_ever_frac: nonzero cells: {(fire_ever_frac>0).sum()}, max frac: {np.nanmax(fire_ever_frac):.4f}")
     print(f"  dryness_proxy range: [{np.nanmin(dryness_proxy):.3f}, {np.nanmax(dryness_proxy):.3f}]")

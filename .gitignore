@@ -24,3 +24,8 @@ __pycache__/
 
 # Unified-protocol runs: checkpoints are large (~100 files); predictions/partitions/JSON are kept
 CDR_PINN_Data/unified/*.pt
+
+# Local only: corrected reruns (not published yet), search scratch files and logs
+CDR_PINN_Data/unified_corrected/
+CDR_PINN_Data/hp_search_tmp/
+logs/

@@ -115,9 +115,12 @@ class AdaptiveLossBalancer:
         self.update_every = update_every
         self.ema = ema
         self._step = 0
+        # optional fixed multipliers applied AFTER gradient balancing (e.g. {"pde": 0.1}); the balancing
+        # itself uses the unscaled losses, so a multiplier changes the physics strength and is not cancelled
+        self.mult = {}
 
     def combine(self, losses: dict, model_params):
-        total = sum(self.weights[n] * losses[n] for n in self.names)
+        total = sum(self.weights[n] * self.mult.get(n, 1.0) * losses[n] for n in self.names)
         self._step += 1
         if self._step % self.update_every == 0:
             grad_norms = {}

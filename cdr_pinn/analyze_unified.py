@@ -1,18 +1,17 @@
 """
-Compile the unified CDR-PINO runs (run_unified_protocol.py) into the tables the paper
-quotes -- port of the audit's results/code/analyze_cdr.py.
+Compile the CDR-PINO runs (run_unified_protocol.py) into the tables the paper quotes.
 
   1. Seed-level results and a per-track / per-config summary (B1/B2: mean over folds or
      regions within a seed, then mean +/- SD across seeds).
   2. Paired physics-config vs 'nophys' tests on IDENTICAL test cells, per seed:
-     DeLong for Track A and B3/B3orig (cell-months pooled); 2-degree block bootstrap for
+     DeLong for Track A and B3 (cell-months pooled); 2-degree block bootstrap for
      B1/B2 (folds / regions pooled within a seed).
-  3. Forest-population re-scoring (test cells with forest_frac > 0, the audit's primary
+  3. Forest-population re-scoring (test cells with forest_frac > 0, the primary
      evaluation population) for A/B1/B2, and forest cell-months for B3.
-  4. CDR-PINO vs the classical "bridge" models (RF / MaxEnt / LogReg trained on
-     CDR-PINO's own 12 km cells, covariates, partitions and label) on the same cells,
+  4. CDR-PINO vs the classical same-cell models (RF / MaxEnt / LogReg trained on
+     CDR-PINO's own 12 km cells, the same 15 variables, partitions and label) on the same cells,
      plus B3 vs the persistence null models -- only if those prediction files exist in
-     BRIDGE_PRED_DIR (written by the classical-model code as
+     BRIDGE_PRED_DIR (written by Integrated_Analysis/step7_models.py bridge as
      bridge12_<track>__<model>[_f<k>|_r<k>].npz with arrays y, p).
   5. TERM_MAGNITUDES_summary.csv collected from every term_magnitudes_<tag>.json
      (written by term_magnitudes.py) found in the unified dir.
@@ -41,10 +40,10 @@ from eval_utils import delong_paired, block_boot_diff, metrics  # noqa: E402
 from preprocessing import DATA_PATH  # noqa: E402
 
 UNIFIED_DIR = os.path.join(STEP8_DIR, "CDR_PINN_Data", "unified")
-# Classical same-cells ("bridge") predictions, produced by the Step 7 / audit classical code
+# Classical same-cells ("bridge") predictions, produced by Integrated_Analysis/step7_models.py (bridge)
 BRIDGE_PRED_DIR = os.path.join(PROJECT_ROOT, "Integrated_Analysis", "Model_Outputs", "bridge_predictions")
-CLASSICAL_TAGS = ("RF_cdr7", "MaxEnt_cdr7", "LogReg_cdr7", "RF_v2agg", "MaxEnt_v2agg", "LogReg_v2agg")
-B3_NULL_TAGS = ("null_climatological_frequency", "null_seasonal_frequency", "RF_monthly_cdr7", "RF_monthly_cdr7_month")
+CLASSICAL_TAGS = ("RF_pino15", "MaxEnt_pino15", "LogReg_pino15", "RF_agg55", "MaxEnt_agg55", "LogReg_agg55")
+B3_NULL_TAGS = ("null_climatological_frequency", "null_seasonal_frequency", "RF_monthly_pino15", "MaxEnt_monthly_pino15")
 N_BOOT = 300
 
 
@@ -71,7 +70,6 @@ def main():
         print(f"No track_*.json in {U} -- run run_unified_protocol.py first."); return
     R = pd.DataFrame(rows)
     R["track"] = R.tag.str.split("_").str[0]
-    R.loc[R.tag.str.startswith("B3orig"), "track"] = "B3orig"
     for c in ("fold", "region"):
         if c not in R.columns:
             R[c] = np.nan
@@ -98,7 +96,7 @@ def main():
 
     # ---------------- 1 + 2: summary and paired physics-vs-nophys ----------------
     summ, paired = [], []
-    for track in ("A", "B1", "B2", "B3", "B3orig"):
+    for track in ("A", "B1", "B2", "B3"):
         sub = R[R.track == track]
         for cfg in sub.config.unique():
             s = sub[sub.config == cfg]
@@ -126,7 +124,7 @@ def main():
                     bls.append(block[m] if m is not None else np.zeros(len(y1), int))
                 y, p1, p2, bl = map(np.concatenate, (ys, p1s, p2s, bls))
                 row = dict(track=track, config=cfg, vs="nophys", seed=int(seed), n=len(y), prevalence=float(y.mean()))
-                if track == "A" or track.startswith("B3"):
+                if track == "A" or track == "B3":
                     row.update({f"delong_{k}": v for k, v in delong_paired(y, p1, p2).items()})
                 else:
                     row.update({f"blockboot_{k}": v for k, v in block_boot_diff(y, p1, p2, bl, n=N_BOOT).items()})
@@ -144,7 +142,7 @@ def main():
         y, p = pred(r.tag)
         if r.track in ("A", "B1", "B2"):
             fm = forest12[test_mask(r.track, extra_of(r))]
-        else:  # B3 / B3orig: predictions are (test months x valid cells), row-major
+        else:  # B3: predictions are (test months x valid cells), row-major
             if len(y) % n_valid:
                 continue
             fm = np.tile(forest_valid, len(y) // n_valid)
@@ -208,7 +206,7 @@ def main():
             if not os.path.exists(fb):
                 continue
             zb = np.load(fb)
-            for tg in R[R.track.isin(["B3", "B3orig"])].tag:
+            for tg in R[R.track == "B3"].tag:
                 y, p = pred(tg)
                 if len(y) != len(zb["y"]) or not np.array_equal(y, zb["y"].astype(int)):
                     continue

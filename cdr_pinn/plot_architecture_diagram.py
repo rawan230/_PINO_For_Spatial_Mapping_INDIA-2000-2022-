@@ -1,17 +1,10 @@
-"""Publication-style schematic of the CDR-PINN architecture: PINO/FNO backbone
-(one-step operator G_theta: u_t -> u_{t+1}) + the three physics heads (D_net,
-advection, rho_net) that assemble the CDR PDE residual, plus the four-term
-adaptive loss. Purely illustrative (box-and-arrow), but every number on it is
-read directly from the real model/training code, not invented:
-  - model.py: FNO2d(width=32, modes_h=modes_w=16, n_layers=4, GELU),
-    DiffusivityHead/ReactionHead (hidden=12, Tanh MLPs), AdvectionHead (single
-    learned scalar).
-  - preprocessing.py: covariate_stack() channel order (7 covariates + u_t = 8
-    input channels), physics_covariates() (which fields feed which head).
-  - train_standard_protocol.py: WIDTH=32, N_LAYERS=4, MODES=16,
-    n_static_channels=7.
-  - losses.py: AdaptiveLossBalancer (Wang, Teng & Perdikaris 2021) over the
-    four loss groups (data / pde / bc / ic).
+"""Schematic of the CDR-PINO architecture: Fourier-neural-operator backbone (one-step operator
+G_theta: u_t -> u_{t+1}) + the three physics heads (D_net, advection, rho_net) that assemble the
+convection-diffusion-reaction residual, plus the adaptive loss. Illustrative (box-and-arrow), but every
+number on it is read from the model code: model.py (FNO2d width 32, 16 x 16 modes, 4 layers, GELU;
+DiffusivityHead 9-12-12-1, ReactionHead 6-12-12-1, AdvectionHead one scalar), preprocessing.py (16
+input channels = the 15 reference variables, aspect as sin/cos; u_t adds one channel), losses.py
+(gradient-norm loss balancing over data / pde / bc / ic).
 """
 import matplotlib
 matplotlib.use("Agg")
@@ -60,31 +53,32 @@ CX = 8.55  # main-flow horizontal center
 # ---------------------------------------------------------------------- #
 # Title
 # ---------------------------------------------------------------------- #
-ax.text(CX, 14.55, "CDR-PINN Architecture", ha="center", fontsize=19, fontweight="bold", color=C_TEXT)
+ax.text(CX, 14.55, "CDR-PINO Architecture", ha="center", fontsize=19, fontweight="bold", color=C_TEXT)
 ax.text(CX, 14.1, "Physics-informed neural operator (PINO/FNO backbone) + convection-diffusion-reaction PDE constraint",
         ha="center", fontsize=11, color="#444444", style="italic")
 
 # ---------------------------------------------------------------------- #
 # Row: Input channels
 # ---------------------------------------------------------------------- #
-ax.text(1.0, 13.35, "Input: 256\u00d7256 grid, 8 channels (7 covariates + $u_t$)", fontsize=10.5, fontweight="bold", color=C_TEXT)
+ax.text(1.0, 13.35, "Input: 256\u00d7256 grid, 17 channels (the 15 reference variables as 16 channels + $u_t$)", fontsize=10.5, fontweight="bold", color=C_TEXT)
 in_y, in_h = 12.35, 0.8
-names = ["$u_t$\n(current-month\nfire logit)", "ndvi_f1", "ndvi_anomaly$_t$", "forest_frac",
-         "dryness$_t$", "slope", "dist_roads", "elevation"]
+names = ["$u_t$\n(state)", "NDVI$_t$", "LST day$_t$", "LST night$_t$", "air temp$_t$", "spec. humid.$_t$",
+         "soil moist.$_t$", "precip$_t$", "wind$_t$", "net LW$_t$", "elevation", "slope", "sin/cos\naspect",
+         "d roads", "d rail", "d water"]
 n_in = len(names)
-in_w = 1.72
-in_gap = 0.12
+in_w = 0.80
+in_gap = 0.06
 in_total = n_in * in_w + (n_in - 1) * in_gap
 in_x0 = CX - in_total / 2
 for i, name in enumerate(names):
-    box(in_x0 + i * (in_w + in_gap), in_y, in_w, in_h, name, C_INPUT, ec="#7d93ab", fontsize=8.6)
+    box(in_x0 + i * (in_w + in_gap), in_y, in_w, in_h, name, C_INPUT, ec="#7d93ab", fontsize=6.6)
 arrow(CX, in_y, CX, in_y - 0.55, color="#7d93ab")
 
 # ---------------------------------------------------------------------- #
 # Lifting layer
 # ---------------------------------------------------------------------- #
 lift_y = in_y - 1.15
-box(CX - 1.85, lift_y, 3.7, 0.6, "Lift: 1\u00d71 Conv2d,  8 \u2192 32 channels", C_BACKBONE, ec="#2f5788", fontsize=10, fontweight="bold")
+box(CX - 1.85, lift_y, 3.7, 0.6, "Lift: 1\u00d71 Conv2d,  17 \u2192 32 channels", C_BACKBONE, ec="#2f5788", fontsize=10, fontweight="bold")
 arrow(CX, lift_y, CX, lift_y - 0.45, color="#555555")
 
 # ---------------------------------------------------------------------- #
@@ -131,7 +125,7 @@ box(CX - 2.4, u_out_y, 4.8, 0.55, "$u_{t+1}$  (next-month fire logit)", "#fff7d6
 # Physics heads (own row, parallel branch)
 # ---------------------------------------------------------------------- #
 heads_title_y = u_out_y - 0.55
-ax.text(start_x, heads_title_y, "Physics heads  (read covariates directly, bypassing the FNO)",
+ax.text(start_x, heads_title_y, "Physics heads  (read the variables directly, bypassing the FNO)",
         fontsize=10.5, fontweight="bold", color=C_TEXT)
 
 heads_y = heads_title_y - 2.15
@@ -145,8 +139,8 @@ hx0 = start_x
 head_boxes_x = [hx0, hx0 + hw + gap, hx0 + 2 * (hw + gap)]
 
 box(head_boxes_x[0], heads_y, hw, heads_h,
-    "DiffusivityHead\nMLP([ndvi_f1, forest_frac]): 2\u219212\u219212\u21921, Tanh\n"
-    "$z = z_{struct} -$ softplus($w$)$\\cdot$ndvi_anomaly$_t$\n"
+    "DiffusivityHead\nMLP(9 monthly variables): 9\u219212\u219212\u21921, Tanh\n"
+    "$z = z_{struct} -$ softplus($w$)$\\cdot$NDVI anomaly$_t$\n"
     "$D(x,y,t) = $ softplus($z$)",
     C_PHYSICS, ec=C_PHYSICS_EDGE, fontsize=8.3)
 
@@ -156,7 +150,7 @@ box(head_boxes_x[1], heads_y, hw, heads_h,
     C_PHYSICS, ec=C_PHYSICS_EDGE, fontsize=8.3)
 
 box(head_boxes_x[2], heads_y, hw, heads_h,
-    "ReactionHead\nMLP([dryness, ndvi_f1, slope, dist_roads]):\n4\u219212\u219212\u21921, Tanh\n"
+    "ReactionHead\nMLP([dryness, NDVI, slope, d roads, d rail, d water]):\n6\u219212\u219212\u21921, Tanh\n"
     "$\\rho(x,y,t) = $ softplus(MLP output)\n"
     "$R = \\rho\\,\\sigma(u)(1-\\sigma(u))$  (logistic-type, on the logit $u$)",
     C_PHYSICS, ec=C_PHYSICS_EDGE, fontsize=8.1)

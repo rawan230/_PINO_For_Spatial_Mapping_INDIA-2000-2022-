@@ -1,21 +1,71 @@
 {
-  "candidates": [
-    {
-      "weight_decay": 0.0,
-      "val_auc": 0.9330166269054619,
-      "nan": false
-    },
-    {
-      "weight_decay": 1e-05,
-      "val_auc": 0.9330166269054619,
-      "nan": false
-    },
-    {
-      "weight_decay": 0.0001,
-      "val_auc": 0.9318434468996816,
-      "nan": false
-    }
-  ],
-  "winner_weight_decay": 0.0,
-  "winner_val_auc": 0.9330166269054619
+ "candidates": [
+  0.0,
+  1e-05,
+  0.0001,
+  0.001
+ ],
+ "configs": [
+  "nophys",
+  "full"
+ ],
+ "seed": 42,
+ "selection": "highest mean validation AUC (test cells unused)",
+ "runs": [
+  {
+   "weight_decay": 0.0,
+   "config": "nophys",
+   "val_auc": 0.9288671348488096,
+   "best_epoch": 50
+  },
+  {
+   "weight_decay": 0.0,
+   "config": "full",
+   "val_auc": 0.7852433614654368,
+   "best_epoch": 80
+  },
+  {
+   "weight_decay": 1e-05,
+   "config": "nophys",
+   "val_auc": 0.9288671348488096,
+   "best_epoch": 50
+  },
+  {
+   "weight_decay": 1e-05,
+   "config": "full",
+   "val_auc": 0.7852433614654368,
+   "best_epoch": 80
+  },
+  {
+   "weight_decay": 0.0001,
+   "config": "nophys",
+   "val_auc": 0.9289505138983248,
+   "best_epoch": 50
+  },
+  {
+   "weight_decay": 0.0001,
+   "config": "full",
+   "val_auc": 0.7952279572314522,
+   "best_epoch": 80
+  },
+  {
+   "weight_decay": 0.001,
+   "config": "nophys",
+   "val_auc": 0.9289396146761659,
+   "best_epoch": 50
+  },
+  {
+   "weight_decay": 0.001,
+   "config": "full",
+   "val_auc": 0.786984148897907,
+   "best_epoch": 80
+  }
+ ],
+ "mean_val_auc": {
+  "0.0": 0.8570552481571232,
+  "1e-05": 0.8570552481571232,
+  "0.0001": 0.8620892355648886,
+  "0.001": 0.8579618817870365
+ },
+ "best_weight_decay": 0.0001
 }
